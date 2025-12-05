@@ -12,11 +12,12 @@ import com.ledgerline.account.service.OutboxWriter;
 import com.ledgerline.shared.exception.BusinessException;
 import com.ledgerline.shared.exception.DuplicateResourceException;
 import java.math.BigDecimal;
+import java.util.Collections;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.jackson.JacksonAutoConfiguration;
@@ -129,23 +130,34 @@ class LedgerServiceIntegrationTest {
         AccountEntity a = open(7L);
         ledger.cashDeposit(cash(a.getId(), "100.00"), "test");
 
-        AtomicInteger succeeded = new AtomicInteger();
+        Callable<Boolean> withdrawal =
+                () -> {
+                    try {
+                        ledger.cashWithdrawal(cash(a.getId(), "7.00"), "test");
+                        return true;
+                    } catch (BusinessException ex) {
+                        assertThat(ex).hasMessage("Insufficient funds");
+                        return false;
+                    }
+                };
+        var attempts = Collections.nCopies(50, withdrawal);
         ExecutorService pool = Executors.newFixedThreadPool(16);
-        for (int i = 0; i < 50; i++) {
-            pool.submit(
-                    () -> {
-                        try {
-                            ledger.cashWithdrawal(cash(a.getId(), "7.00"), "test");
-                            succeeded.incrementAndGet();
-                        } catch (BusinessException expected) {
-                            // insufficient funds
-                        }
-                    });
+        int succeeded = 0;
+        int rejected = 0;
+        try {
+            for (var result : pool.invokeAll(attempts, 60, TimeUnit.SECONDS)) {
+                if (result.get()) {
+                    succeeded++;
+                } else {
+                    rejected++;
+                }
+            }
+        } finally {
+            pool.shutdownNow();
         }
-        pool.shutdown();
-        assertThat(pool.awaitTermination(60, TimeUnit.SECONDS)).isTrue();
 
-        assertThat(succeeded.get()).isEqualTo(14);
+        assertThat(succeeded).isEqualTo(14);
+        assertThat(rejected).isEqualTo(36);
         assertThat(balance(a)).isEqualByComparingTo("2");
         assertThat(ledger.reconcile().healthy()).isTrue();
     }
